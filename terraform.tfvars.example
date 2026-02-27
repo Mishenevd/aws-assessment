@@ -1,0 +1,3 @@
+user_email  = "your-email@example.com"
+github_repo = "https://github.com/your-username/aws-assessment"
+unleash_sns_topic_arn = "arn:aws:sns:us-east-1:123456789012:unleash-topic"

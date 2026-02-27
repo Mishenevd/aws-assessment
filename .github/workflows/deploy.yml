@@ -1,0 +1,354 @@
+name: Deploy Infrastructure
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  TF_VERSION: "1.6.0"
+  PYTHON_VERSION: "3.11"
+  AWS_REGION: "us-east-1"
+  UNLEASH_SNS_TOPIC_ARN: "arn:aws:sns:us-east-1:637226132752:Candidate-Verification-Topic"
+
+jobs:
+  lint-and-validate:
+    name: Lint and Validate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init (no backend)
+        run: terraform init -backend=false
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r test/requirements.txt
+
+      - name: Lint Python code (non-blocking)
+        run: |
+          pip install pylint
+          pylint lambda/greeter/handler.py lambda/dispatcher/handler.py test/test_deployment.py || true
+
+  lambda-tests:
+    name: Lambda Unit Tests
+    runs-on: ubuntu-latest
+    needs: lint-and-validate
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r lambda/requirements-test.txt
+
+      - name: Run dispatcher tests
+        run: |
+          cd lambda/dispatcher
+          pytest test_handler.py -v --cov=handler --cov-report=term --cov-report=xml
+
+      - name: Run greeter tests
+        run: |
+          cd lambda/greeter
+          pytest test_handler.py -v --cov=handler --cov-report=term --cov-report=xml
+
+      - name: Upload coverage reports
+        uses: codecov/codecov-action@v4
+        if: always()
+        with:
+          files: ./lambda/dispatcher/coverage.xml,./lambda/greeter/coverage.xml
+          flags: lambda-tests
+          fail_ci_if_error: false
+
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: lint-and-validate
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run tfsec
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          soft_fail: false
+          format: sarif
+          additional_args: --minimum-severity MEDIUM
+
+      - name: Upload tfsec SARIF to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: results.sarif
+          category: tfsec
+
+      - name: Run Checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: .
+          framework: terraform
+          soft_fail: false
+          output_format: sarif
+          output_file_path: checkov-results.sarif
+          quiet: false
+
+      - name: Upload Checkov SARIF to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: checkov-results.sarif
+          category: checkov
+
+  plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    needs: [lint-and-validate, lambda-tests, security-scan]
+    if: github.event_name == 'pull_request'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        run: terraform init
+
+      - name: Create terraform.tfvars
+        run: |
+          cat > terraform.tfvars <<EOF
+          user_email            = "${{ secrets.USER_EMAIL }}"
+          github_repo           = "${{ github.server_url }}/${{ github.repository }}"
+          unleash_sns_topic_arn = "${{ env.UNLEASH_SNS_TOPIC_ARN }}"
+          EOF
+
+      - name: Terraform Plan
+        run: terraform plan -out=tfplan
+
+      - name: Upload Plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan
+          path: tfplan
+          retention-days: 5
+
+  deploy:
+    name: Deploy Infrastructure
+    runs-on: ubuntu-latest
+    needs: [lint-and-validate, lambda-tests, security-scan]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        run: terraform init
+
+      - name: Create terraform.tfvars
+        run: |
+          cat > terraform.tfvars <<EOF
+          user_email            = "${{ secrets.USER_EMAIL }}"
+          github_repo           = "${{ github.server_url }}/${{ github.repository }}"
+          unleash_sns_topic_arn = "${{ env.UNLEASH_SNS_TOPIC_ARN }}"
+          EOF
+
+      - name: Terraform Apply
+        run: terraform apply -auto-approve
+
+      - name: Extract Terraform Outputs
+        id: tf_outputs
+        run: |
+          echo "user_pool_id=$(terraform output -raw cognito_user_pool_id)" >> $GITHUB_OUTPUT
+          echo "client_id=$(terraform output -raw cognito_user_pool_client_id)" >> $GITHUB_OUTPUT
+          echo "us_east_1_url=$(terraform output -raw us_east_1_api_endpoint)" >> $GITHUB_OUTPUT
+          echo "eu_west_1_url=$(terraform output -raw eu_west_1_api_endpoint)" >> $GITHUB_OUTPUT
+
+      - name: Save outputs
+        run: |
+          cat > deployment-outputs.json <<EOF
+          {
+            "user_pool_id": "${{ steps.tf_outputs.outputs.user_pool_id }}",
+            "client_id": "${{ steps.tf_outputs.outputs.client_id }}",
+            "us_east_1_url": "${{ steps.tf_outputs.outputs.us_east_1_url }}",
+            "eu_west_1_url": "${{ steps.tf_outputs.outputs.eu_west_1_url }}"
+          }
+          EOF
+
+      - name: Upload Deployment Outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-outputs
+          path: deployment-outputs.json
+          retention-days: 30
+
+  test:
+    name: Run Integration Tests
+    runs-on: ubuntu-latest
+    needs: deploy
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r test/requirements.txt
+
+      - name: Download Deployment Outputs
+        uses: actions/download-artifact@v4
+        with:
+          name: deployment-outputs
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set Cognito Password
+        if: secrets.COGNITO_PASSWORD != ''
+        run: |
+          USER_POOL_ID=$(jq -r '.user_pool_id' deployment-outputs.json)
+          aws cognito-idp admin-set-user-password \
+            --user-pool-id "$USER_POOL_ID" \
+            --username "${{ secrets.USER_EMAIL }}" \
+            --password "${{ secrets.COGNITO_PASSWORD }}" \
+            --permanent \
+            --region us-east-1 || echo "Password already set or unable to set"
+
+      - name: Run Integration Tests
+        run: |
+          USER_POOL_ID=$(jq -r '.user_pool_id' deployment-outputs.json)
+          CLIENT_ID=$(jq -r '.client_id' deployment-outputs.json)
+          US_EAST_1_URL=$(jq -r '.us_east_1_url' deployment-outputs.json)
+          EU_WEST_1_URL=$(jq -r '.eu_west_1_url' deployment-outputs.json)
+
+          echo "Test configuration:"
+          echo "  User Pool ID: $USER_POOL_ID"
+          echo "  Client ID: $CLIENT_ID"
+          echo "  US-EAST-1 URL: $US_EAST_1_URL"
+          echo "  EU-WEST-1 URL: $EU_WEST_1_URL"
+
+          if [ -n "${{ secrets.COGNITO_PASSWORD }}" ]; then
+            mkdir -p test-results
+            echo "Running integration tests..."
+            python test/test_deployment.py \
+              --user-pool-id "$USER_POOL_ID" \
+              --client-id "$CLIENT_ID" \
+              --username "${{ secrets.USER_EMAIL }}" \
+              --password "${{ secrets.COGNITO_PASSWORD }}" \
+              --us-east-1-url "$US_EAST_1_URL" \
+              --eu-west-1-url "$EU_WEST_1_URL" \
+              | tee test-results/integration-test.log
+          else
+            echo "⚠️  COGNITO_PASSWORD secret not configured. Skipping integration tests."
+            echo "   To enable integration tests:"
+            echo "   1. Set a permanent password using: make set-password"
+            echo "   2. Add COGNITO_PASSWORD to GitHub Secrets"
+          fi
+
+      - name: Upload Test Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: test-results/
+          retention-days: 30
+
+  destroy:
+    name: Destroy Infrastructure
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    needs: test
+    environment: destruction
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        run: terraform init
+
+      - name: Create terraform.tfvars
+        run: |
+          cat > terraform.tfvars <<EOF
+          user_email            = "${{ secrets.USER_EMAIL }}"
+          github_repo           = "${{ github.server_url }}/${{ github.repository }}"
+          unleash_sns_topic_arn = "${{ env.UNLEASH_SNS_TOPIC_ARN }}"
+          EOF
+
+      - name: Terraform Destroy
+        run: terraform destroy -auto-approve

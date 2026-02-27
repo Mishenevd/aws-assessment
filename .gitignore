@@ -1,0 +1,55 @@
+# ======================
+# Terraform
+# ======================
+.terraform/
+terraform.tfstate*
+tfplan
+crash.log
+crash.*.log
+*.tfvars.json
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# IMPORTANT: do NOT ignore .terraform.lock.hcl
+# It should be committed for provider version locking.
+
+# ======================
+# Python
+# ======================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+ENV/
+*.egg-info/
+.coverage
+coverage.xml
+htmlcov/
+
+# ======================
+# IDE / OS
+# ======================
+.vscode/
+.idea/
+*.iml
+.DS_Store
+*.swp
+*.swo
+
+# ======================
+# Secrets
+# ======================
+*.pem
+*.key
+.env
+terraform.tfvars
+
+# ======================
+# Test / CI outputs
+# ======================
+test-results/
+deployment-outputs.json
